@@ -1,0 +1,36 @@
+{
+  "name": "@linto/meet-plugin-transcription",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LinTO transcription — deploy-time external bundle for the meet plugin host (Option B). Self-registering UMD/IIFE loaded via VITE_PLUGIN_BUNDLES.",
+  "scripts": {
+    "build": "vite build --config vite.config.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "//": "Runtime deps are BUNDLED into the IIFE. react-query is deliberately NOT shared cross-bundle (the plugin brings its own + its own QueryClientProvider); socket.io-client is likewise bundled.",
+  "dependencies": {
+    "@tanstack/react-query": "5.100.14",
+    "i18next": "26.2.0",
+    "i18next-browser-languagedetector": "8.2.1",
+    "react-i18next": "17.0.8",
+    "socket.io-client": "^4.8.3"
+  },
+  "//peers": "These are EXTERNAL to the bundle — resolved at runtime to the host globals published by plugins/host.ts#publishHostGlobals (see vite.plugin.config.ts HOST_GLOBALS).",
+  "peerDependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "valtio": "2.3.2",
+    "livekit-client": "2.19.0",
+    "@livekit/components-react": "2.9.21"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "6.0.2",
+    "typescript": "6.0.3",
+    "vite": "8.0.14",
+    "vitest": "^3.2.6"
+  }
+}
