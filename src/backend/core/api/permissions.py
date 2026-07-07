@@ -12,6 +12,28 @@ ACTION_FOR_METHOD_TO_PERMISSION = {
 }
 
 
+def get_recording_permission_level(mode, room=None):
+    """Return the configured permission level for a recording ``mode``.
+
+    The room's ``configuration`` overrides the global default. Levels are
+    ``"authenticated"`` (any logged-in user) or ``"admin_owner"`` (room admins
+    and owners only). Shared by the DRF recording permission and the LinTO
+    transcription-bot service so both gate on the SAME rule.
+    """
+    if mode == "screen_recording":
+        key = "screen_recording_permission"
+        default = getattr(settings, "RECORDING_SCREEN_PERMISSION", "admin_owner")
+    elif mode == "transcript":
+        key = "transcript_permission"
+        default = getattr(settings, "RECORDING_TRANSCRIPT_PERMISSION", "admin_owner")
+    else:
+        return "admin_owner"
+
+    if room and room.configuration:
+        return room.configuration.get(key, default)
+    return default
+
+
 class IsAuthenticated(permissions.BasePermission):
     """
     Allows access only to authenticated users. Alternative method checking the presence

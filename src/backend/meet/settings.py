@@ -466,8 +466,24 @@ class Base(Configuration):
         ),
         # Plugins namespace: core validates only the envelope (``PluginsValue``);
         # each plugin's extras are validated frontend-side.
+        # The same LINTO_* env vars feed the ``linto.transcription`` block.
         "plugins": PluginsValue(
-            {}, environ_name="FRONTEND_PLUGINS", environ_prefix=None
+            {
+                "linto.transcription": {
+                    "enabled": values.BooleanValue(
+                        False,
+                        environ_name="LINTO_FEATURE_ENABLED",
+                        environ_prefix=None,
+                    ),
+                    "hide_legacy_tools": values.BooleanValue(
+                        False,
+                        environ_name="LINTO_HIDE_LEGACY_TOOLS",
+                        environ_prefix=None,
+                    ),
+                }
+            },
+            environ_name="FRONTEND_PLUGINS",
+            environ_prefix=None,
         ),
     }
 
@@ -475,6 +491,78 @@ class Base(Configuration):
     # runtime-config root as ``hidden_tools``.
     HIDDEN_TOOLS = values.ListValue(
         [], environ_name="FRONTEND_HIDDEN_TOOLS", environ_prefix=None
+    )
+
+    # ── LinTO transcription-bot "app" (panel-driven Visio bot) ───────────────
+    # The Meet backend drives a Studio quick-meeting bot exactly as the Studio UI
+    # does (POST /api/organizations/{org}/quickMeeting + /bots), so live
+    # transcription flows AND a finalized Studio conversation + LLM summary is
+    # produced on stop.
+    LINTO_FEATURE_ENABLED = values.BooleanValue(
+        False, environ_name="LINTO_FEATURE_ENABLED", environ_prefix=None
+    )
+    # When True, the single LinTO tool REPLACES the legacy Transcrire/Enregistrer
+    # tools. Default False (transition): the LinTO tool is ADDED alongside them, so
+    # the native egress-recording flow (and its tests) keep working until the LinTO
+    # panel covers recording too.
+    LINTO_HIDE_LEGACY_TOOLS = values.BooleanValue(
+        False, environ_name="LINTO_HIDE_LEGACY_TOOLS", environ_prefix=None
+    )
+    # Browser-facing studio-api socket.io base URL: the panel connects here to
+    # receive live partials/finals/translations for the public session token.
+    LINTO_STUDIO_WS_URL = values.Value(
+        "", environ_name="LINTO_STUDIO_WS_URL", environ_prefix=None
+    )
+    LINTO_BOT_PROVIDER = values.Value(
+        "visio", environ_name="LINTO_BOT_PROVIDER", environ_prefix=None
+    )
+    # PHASE 2: when True, inject session.meta.linto_native so the native LiveKit
+    # agent (visio-bot-service, capability "visio-native") can join the room. The
+    # provider sent to Studio stays "visio"; the Scheduler routes visio →
+    # [visio-native, visio] via BOT_PROVIDER_FALLBACK_VISIO.
+    LINTO_VISIO_NATIVE_ENABLED = values.BooleanValue(
+        False, environ_name="LINTO_VISIO_NATIVE_ENABLED", environ_prefix=None
+    )
+    # LiveKit signaling URL the native agent connects to FROM linto-net. NB: in the
+    # workspace LiveKit listens on the OFFSET port internally (37880), not 7880.
+    LINTO_NATIVE_LIVEKIT_URL = values.Value(
+        "ws://livekit:37880",
+        environ_name="LINTO_NATIVE_LIVEKIT_URL",
+        environ_prefix=None,
+    )
+    # TTL (seconds) of the room-scoped join token Meet mints for the native agent.
+    # Sized to exceed the max meeting duration (default 12h): LiveKit never drops a
+    # CONNECTED session when the token expires, only a post-expiry reconnection
+    # re-validates, so a generous TTL covers in-meeting reconnects.
+    LINTO_NATIVE_TOKEN_TTL = values.IntegerValue(
+        43200, environ_name="LINTO_NATIVE_TOKEN_TTL", environ_prefix=None
+    )
+    # Session-API base (with /v1), read directly for live captions (no auth on net).
+    LINTO_SESSION_API_URL = values.Value(
+        None, environ_name="LINTO_SESSION_API_URL", environ_prefix=None
+    )
+    # Public room URL base the bot navigates to (e.g. http://127.0.0.1.nip.io:33000).
+    MEET_PUBLIC_URL = values.Value(
+        None, environ_name="MEET_PUBLIC_URL", environ_prefix=None
+    )
+    # Service auth to Studio (org-scoped quickMeeting/bots need BOT+MICROPHONE
+    # rights). No credential is baked in: set LINTO_STUDIO_AUTH_EMAIL/PASSWORD to a
+    # dedicated service account, or rely on a static LINTO_STUDIO_API_TOKEN that
+    # carries those rights (used as the fallback when no password is set).
+    LINTO_STUDIO_AUTH_EMAIL = values.Value(
+        "", environ_name="LINTO_STUDIO_AUTH_EMAIL", environ_prefix=None
+    )
+    LINTO_STUDIO_AUTH_PASSWORD = values.Value(
+        "",
+        environ_name="LINTO_STUDIO_AUTH_PASSWORD",
+        environ_prefix=None,
+    )
+    # Optional pins; empty → resolved dynamically (admin's org / first quickMeeting profile).
+    LINTO_STUDIO_DEFAULT_ORG_ID = values.Value(
+        "", environ_name="LINTO_STUDIO_DEFAULT_ORG_ID", environ_prefix=None
+    )
+    LINTO_STUDIO_DEFAULT_PROFILE_ID = values.Value(
+        "", environ_name="LINTO_STUDIO_DEFAULT_PROFILE_ID", environ_prefix=None
     )
 
     # Mail

@@ -1,0 +1,1084 @@
+"""Tasks related to LinTO Studio transcription."""
+
+import logging
+import smtplib
+
+from django.conf import settings
+from django.core.files.storage import default_storage
+from django.core.mail import EmailMultiAlternatives
+from django.template.loader import render_to_string
+from django.utils import timezone
+from django.utils.translation import get_language, override
+from django.utils.translation import gettext_lazy as _
+
+import bleach
+import markdown as markdown_lib
+from asgiref.sync import async_to_sync, sync_to_async
+
+from core import models
+from core.recording.enums import FileExtension
+from core.services.audio_extract import extract_audio_from_video
+from core.tasks._base import NotificationTask
+from core.tasks._errors import TransientError, classify_external
+from core.tasks._state import ensure_state, mark_done, save_state, step_done
+from core.tasks._task import task
+
+logger = logging.getLogger(__name__)
+
+_SUMMARY_HTML_TAGS = [
+    "p",
+    "br",
+    "strong",
+    "em",
+    "b",
+    "i",
+    "u",
+    "ul",
+    "ol",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "blockquote",
+    "code",
+    "pre",
+    "a",
+]
+_SUMMARY_HTML_ATTRS = {"a": ["href", "title"]}
+
+
+def _render_summary_html(text):
+    """Render LinTO summary markdown to a sanitized HTML fragment."""
+    if not text:
+        return None
+    html = markdown_lib.markdown(text, extensions=["extra", "sane_lists", "nl2br"])
+    return bleach.clean(
+        html,
+        tags=_SUMMARY_HTML_TAGS,
+        attributes=_SUMMARY_HTML_ATTRS,
+        strip=True,
+    )
+
+
+async def _await_media(handle, recording_id) -> dict:
+    """Register media-poll handlers and await completion, returning ``result``.
+
+    ``result`` carries ``success`` (bool) and, on success, ``media`` (the media
+    object). The engine ``"error"`` event maps to a permanent failure
+    (``success=False``); a poll ``"exception"`` event (transient HTTP/network
+    failure) is captured and RE-RAISED so the caller's ``classify_external``
+    block converts it into a :class:`TransientError` → Celery retry. These two
+    failure kinds are kept distinct on purpose.
+    """
+    import asyncio
+
+    done_event = asyncio.Event()
+    result = {}
+    captured = {}
+
+    def on_done(media_obj):
+        result["media"] = media_obj
+        result["success"] = True
+        done_event.set()
+
+    def on_error(*args):
+        result["success"] = False
+        done_event.set()
+
+    def on_exception(exc):
+        captured["exc"] = exc
+        done_event.set()
+
+    handle.on("done", on_done)
+    handle.on("error", on_error)
+    handle.on("exception", on_exception)
+
+    def on_update(job):
+        job_state = job.get("state") if job else "unknown"
+        logger.info("LinTO transcription %s: %s", recording_id, job_state)
+
+    handle.on("update", on_update)
+
+    try:
+        await asyncio.wait_for(done_event.wait(), timeout=3600)
+    finally:
+        # Cancel the background poll task whether we exit normally, via the
+        # 3600s timeout, or via the re-raised exception below.
+        handle.stop()
+
+    if "exc" in captured:
+        # Transient poll failure (HTTP 5xx / network): re-raise so the
+        # surrounding classify_external(...) maps it to TransientError → retry.
+        raise captured["exc"]
+
+    return result
+
+
+_RETRY_KWARGS = {
+    "bind": True,
+    "base": NotificationTask,
+    "autoretry_for": (TransientError,),
+    "retry_backoff": 5,
+    "retry_backoff_max": 600,
+    "max_retries": getattr(settings, "RECORDING_NOTIFICATION_MAX_RETRIES", 4),
+    "retry_jitter": True,
+}
+
+
+# ── shared, backend-agnostic delivery helpers ────────────────────────────────
+# The summary / export / share / Twake / email blocks are reused by BOTH the
+# recording-based ``process_linto_transcription`` (checkpoints in
+# ``recording.linto_state``) and the bot-live ``process_bot_live_summary``
+# (checkpoints in ``room.configuration["linto_summary"]``). Each block is
+# idempotent through a generic ``_StepCheckpoint`` so neither flow re-runs a
+# completed step on a retry.
+
+
+class _StepCheckpoint:
+    """Generic idempotent step-checkpoint over a backing store.
+
+    ``is_done`` is a sync ``(name) -> bool``; ``mark`` is an async ``(name)``
+    that records the step as done and persists it. This lets the same delivery
+    helpers checkpoint against a ``Recording`` OR a ``Room`` config dict.
+    """
+
+    def __init__(self, *, is_done, mark):
+        self._is_done = is_done
+        self._mark = mark
+
+    def done(self, name) -> bool:
+        return bool(self._is_done(name))
+
+    async def mark(self, name):
+        await self._mark(name)
+
+
+_PUBLICATION_MIME_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "odt": "application/vnd.oasis.opendocument.text",
+}
+
+
+def _publication_meta(pub_format, room_name, date_str):
+    """Return the ``(filename, mime_type)`` of the exported publication file."""
+    pub_mime = _PUBLICATION_MIME_TYPES.get(pub_format, "application/octet-stream")
+    pub_filename = f"transcription-{room_name}-{date_str}.{pub_format}"
+    return pub_filename, pub_mime
+
+
+def _extract_summary_preview(summary_result):
+    """Extract the human-readable summary text from the SDK summary result."""
+    if summary_result.get("content"):
+        content = summary_result["content"]
+        if isinstance(content, dict):
+            return content.get("text") or content.get("content") or str(content)
+        if isinstance(content, str):
+            return content
+    return None
+
+
+async def _tag_and_move(linto, conversation_id, log_id, checkpoint):
+    """Tag the conversation as Visio and move it into the Visio folder (soft-fail)."""
+    if conversation_id and not checkpoint.done("tag"):
+        try:
+            tag_id = await linto.ensure_tag(
+                name=settings.LINTO_VISIO_TAG_NAME,
+                category_name=settings.LINTO_VISIO_TAG_CATEGORY,
+            )
+            if tag_id:
+                await linto.add_conversation_tag(conversation_id, tag_id)
+                logger.info(
+                    "Tagged conversation %s with %s for %s",
+                    conversation_id,
+                    settings.LINTO_VISIO_TAG_NAME,
+                    log_id,
+                )
+                await checkpoint.mark("tag")
+            else:
+                logger.warning("No tag id resolved for %s, skipping tag", log_id)
+        except Exception:
+            logger.exception("Tag conversation error for %s, continuing", log_id)
+
+    if conversation_id and not checkpoint.done("move"):
+        try:
+            folder_id = await linto.ensure_folder(
+                name=settings.LINTO_VISIO_FOLDER_NAME,
+                visibility="private",
+            )
+            if folder_id:
+                await linto.move_to_folder(folder_id, conversation_id)
+                logger.info(
+                    "Moved conversation %s into folder %s for %s",
+                    conversation_id,
+                    settings.LINTO_VISIO_FOLDER_NAME,
+                    log_id,
+                )
+                await checkpoint.mark("move")
+            else:
+                logger.warning("No folder id resolved for %s, skipping move", log_id)
+        except Exception:
+            logger.exception("Move conversation error for %s, continuing", log_id)
+
+
+async def _summarize_conversation(linto, conversation_id, log_id, checkpoint):
+    """Trigger an LLM summary (soft-fail). Returns the summary_result dict."""
+    import asyncio
+
+    summary_result = {}
+    if not getattr(settings, "LINTO_LLM_SUMMARY_ENABLED", True):
+        return summary_result
+    if checkpoint.done("summary"):
+        return summary_result
+    try:
+        services = await linto.list_llm_services()
+        if services:
+            service_route = (
+                getattr(settings, "LINTO_LLM_SERVICE_ROUTE", None)
+                or services[0].get("route")
+                or services[0].get("name")
+            )
+            logger.info(
+                "Triggering LLM summary for %s (service=%s)", log_id, service_route
+            )
+
+            summary_handle = await linto.summarize(conversation_id, service_route)
+            summary_done = asyncio.Event()
+
+            def on_summary_done(result):
+                summary_result["success"] = True
+                if isinstance(result, dict):
+                    summary_result["content"] = result.get("content")
+                    summary_result["job_id"] = result.get("jobId")
+                else:
+                    summary_result["content"] = result
+                summary_done.set()
+
+            def on_summary_error(*args):
+                summary_result["success"] = False
+                summary_done.set()
+
+            def on_summary_update(export):
+                status = export.get("status") if export else "unknown"
+                logger.info("LLM summary %s: %s", log_id, status)
+
+            summary_handle.on("done", on_summary_done)
+            summary_handle.on("error", on_summary_error)
+            summary_handle.on("update", on_summary_update)
+
+            timeout = getattr(settings, "LINTO_LLM_SUMMARY_TIMEOUT", 600)
+            await asyncio.wait_for(summary_done.wait(), timeout=timeout)
+
+            if summary_result.get("success"):
+                logger.info("LLM summary done for %s", log_id)
+                await checkpoint.mark("summary")
+            else:
+                logger.warning("LLM summary failed for %s, continuing", log_id)
+        else:
+            logger.info(
+                "No LLM services available, skipping summary for %s", log_id
+            )
+    except Exception:
+        logger.exception("LLM summary error for %s, continuing", log_id)
+    return summary_result
+
+
+async def _generate_document(linto, conversation_id, summary_result, log_id, checkpoint):
+    """Export the publication document (soft-fail). Returns ``(pdf_content, pub_format)``.
+
+    With a summary: export via publication template. Without one: download the
+    raw transcription as DOCX. ``pub_format`` reflects what was actually produced.
+    """
+    pdf_content = None
+    pub_format = getattr(settings, "LINTO_PUBLICATION_FORMAT", "pdf")
+
+    if not checkpoint.done("document"):
+        if summary_result.get("success") and summary_result.get("job_id"):
+            try:
+                job_id = summary_result["job_id"]
+                template_id = getattr(settings, "LINTO_PUBLICATION_TEMPLATE_ID", None)
+                if not template_id:
+                    result = await linto.get_publication_templates()
+                    templates = (
+                        result.get("templates", result)
+                        if isinstance(result, dict)
+                        else result
+                    )
+                    if isinstance(templates, list) and templates:
+                        default = next(
+                            (t for t in templates if t.get("is_default")),
+                            templates[0],
+                        )
+                        template_id = default.get("id") or default.get("_id")
+
+                if template_id:
+                    logger.info(
+                        "Exporting %s for %s (job=%s, template=%s)",
+                        pub_format,
+                        log_id,
+                        job_id,
+                        template_id,
+                    )
+                    pdf_content = await linto.export_with_template(
+                        job_id=job_id,
+                        format=pub_format,
+                        template_id=template_id,
+                    )
+                    logger.info(
+                        "%s exported for %s: %d bytes",
+                        pub_format.upper(),
+                        log_id,
+                        len(pdf_content) if pdf_content else 0,
+                    )
+                    if pdf_content:
+                        await checkpoint.mark("document")
+                else:
+                    logger.warning(
+                        "No publication template found for %s, skipping document",
+                        log_id,
+                    )
+            except Exception:
+                logger.exception(
+                    "Document generation error for %s, continuing", log_id
+                )
+
+        elif conversation_id:
+            try:
+                download_format = (
+                    pub_format if pub_format in ("docx", "odt") else "docx"
+                )
+                logger.info(
+                    "Downloading transcription as %s for %s", download_format, log_id
+                )
+                pdf_content = await linto.download_conversation(
+                    conversation_id=conversation_id,
+                    format=download_format,
+                )
+                pub_format = download_format
+                logger.info(
+                    "%s downloaded for %s: %d bytes",
+                    pub_format.upper(),
+                    log_id,
+                    len(pdf_content) if pdf_content else 0,
+                )
+                if pdf_content:
+                    await checkpoint.mark("document")
+            except Exception:
+                logger.exception(
+                    "Transcription download error for %s, continuing", log_id
+                )
+
+    return pdf_content, pub_format
+
+
+async def _share_conversation(linto, conversation_id, recipient_user, log_id, checkpoint):
+    """Share the conversation with the recipient (soft-fail)."""
+    if (
+        recipient_user
+        and recipient_user.email
+        and conversation_id
+        and not checkpoint.done("share")
+    ):
+        try:
+            await linto.share_conversation(
+                conversation_id=conversation_id,
+                email=recipient_user.email,
+                right=31,  # READ+COMMENT+WRITE+SHARE+DELETE (OWNER=32 is reserved)
+                notify=False,  # meet/ sends its own recap email — skip LinTO's
+            )
+            logger.info(
+                "Conversation shared with %s (right=31) for %s",
+                recipient_user.email,
+                log_id,
+            )
+            await checkpoint.mark("share")
+        except Exception:
+            logger.exception("Share conversation error for %s, continuing", log_id)
+
+
+async def _deliver_to_twake(  # noqa: PLR0913 - delivery needs the full context
+    *,
+    conversation_id,
+    recipient_user,
+    transcript_text,
+    summary_preview,
+    pdf_content,
+    pub_filename,
+    pub_mime,
+    meeting_time,
+    extra_files_provider,
+    log_id,
+    checkpoint,
+):
+    """Upload transcript/summary/shortcut/document to Twake Drive (soft-fail).
+
+    ``extra_files_provider`` is an optional async callable returning a list of
+    ``(filename, content, content_type)`` for any original-media bytes (the
+    recording flow uploads the mp4/ogg; the live flow passes ``None`` — text only).
+    Returns the Twake Drive folder link, or ``None``.
+    """
+    twake_configured = getattr(settings, "CLOUDERY_URL", None) and getattr(
+        settings, "CLOUDERY_TOKEN", None
+    )
+    if not twake_configured or checkpoint.done("twake"):
+        return None
+
+    twake_drive_link = None
+    try:
+        from core.services.twake_drive import (
+            build_drive_link,
+            ensure_meeting_directory,
+            get_drive_token,
+            save_file,
+        )
+
+        if recipient_user and recipient_user.sub:
+            sub = recipient_user.sub
+            domain = getattr(settings, "TWAKE_INSTANCE_DOMAIN", "twake.linagora.com")
+            instance = (
+                getattr(settings, "TWAKE_DEV_INSTANCE_OVERRIDE", None)
+                or f"{sub}.{domain}"
+            )
+
+            drive_token = await get_drive_token(
+                cloudery_url=settings.CLOUDERY_URL,
+                cloudery_token=settings.CLOUDERY_TOKEN,
+                instance=instance,
+            )
+
+            dirname = f"Reunion_{meeting_time}"
+            dir_id = await ensure_meeting_directory(instance, drive_token, dirname)
+
+            await save_file(
+                instance=instance,
+                token=drive_token,
+                dir_id=dir_id,
+                filename=f"Transcription_{meeting_time}.cozy-note",
+                content=transcript_text or "",
+                content_type="text/vnd.cozy.note+markdown",
+            )
+
+            if summary_preview:
+                await save_file(
+                    instance=instance,
+                    token=drive_token,
+                    dir_id=dir_id,
+                    filename="Résumé.cozy-note",
+                    content=summary_preview,
+                    content_type="text/vnd.cozy.note+markdown",
+                )
+
+            # Original media bytes (recording flow only); live = text-only.
+            if extra_files_provider is not None:
+                for filename, content, content_type in await extra_files_provider():
+                    await save_file(
+                        instance=instance,
+                        token=drive_token,
+                        dir_id=dir_id,
+                        filename=filename,
+                        content=content,
+                        content_type=content_type,
+                    )
+
+            # LinTO Studio shortcut
+            frontend_url = getattr(settings, "LINTO_STUDIO_FRONTEND_URL", None)
+            if frontend_url and conversation_id:
+                shortcut_url = (
+                    f"{frontend_url}/interface/conversations/"
+                    f"{conversation_id}/transcription"
+                )
+                shortcut_content = f"[InternetShortcut]\nURL={shortcut_url}\n"
+                await save_file(
+                    instance=instance,
+                    token=drive_token,
+                    dir_id=dir_id,
+                    filename="Plus_de_detail_dans_linto.url",
+                    content=shortcut_content,
+                    content_type="application/x-url",
+                )
+
+            # Formatted document (PDF/DOCX from publication)
+            if pdf_content:
+                await save_file(
+                    instance=instance,
+                    token=drive_token,
+                    dir_id=dir_id,
+                    filename=pub_filename,
+                    content=pdf_content,
+                    content_type=pub_mime,
+                )
+
+            twake_drive_link = build_drive_link(instance, dir_id)
+            logger.info(
+                "Files uploaded to Twake Drive for %s: %s", log_id, twake_drive_link
+            )
+            await checkpoint.mark("twake")
+        else:
+            logger.warning(
+                "No recipient with sub found for %s, skipping Twake Drive", log_id
+            )
+    except Exception:
+        logger.exception("Twake Drive upload error for %s, continuing", log_id)
+    return twake_drive_link
+
+
+async def _send_recap_emails(  # noqa: PLR0913 - recap email needs the full context
+    *,
+    recipient_users,
+    room_name,
+    meeting_dt,
+    summary_preview,
+    twake_drive_link,
+    pdf_content,
+    pub_filename,
+    pub_mime,
+    log_id,
+    checkpoint,
+):
+    """Send the recap email to each recipient (with email). Idempotent via checkpoint."""
+    if checkpoint.done("email"):
+        logger.info("Email already sent for %s, skipping", log_id)
+        return
+
+    email_failures = False
+    for user in recipient_users:
+        if not user.email:
+            continue
+        try:
+
+            @sync_to_async
+            def _send_email(user=user):
+                language = user.language or get_language()
+                with override(language):
+                    ctx = {
+                        "brandname": settings.EMAIL_BRAND_NAME,
+                        "support_email": settings.EMAIL_SUPPORT_EMAIL,
+                        "logo_img": settings.EMAIL_LOGO_IMG,
+                        "room_name": room_name,
+                        "recording_date": meeting_dt.astimezone(
+                            user.timezone
+                        ).strftime("%Y-%m-%d"),
+                        "recording_time": meeting_dt.astimezone(
+                            user.timezone
+                        ).strftime("%H:%M"),
+                        "summary_preview": summary_preview,
+                        "summary_preview_html": _render_summary_html(summary_preview),
+                        "twake_drive_link": twake_drive_link,
+                        "has_pdf_attachment": (
+                            pdf_content is not None and not twake_drive_link
+                        ),
+                    }
+                    msg_html = render_to_string("mail/html/transcription.html", ctx)
+                    msg_plain = render_to_string("mail/text/transcription.txt", ctx)
+                    subject = str(_("Your meeting transcription is ready"))
+                    email_msg = EmailMultiAlternatives(
+                        subject.capitalize(),
+                        msg_plain,
+                        settings.EMAIL_FROM,
+                        [user.email],
+                    )
+                    email_msg.attach_alternative(msg_html, "text/html")
+                    if pdf_content and not twake_drive_link:
+                        email_msg.attach(
+                            pub_filename,
+                            pdf_content,
+                            pub_mime,
+                        )
+                    email_msg.send(fail_silently=False)
+
+            await _send_email()
+            logger.info(
+                "Sent transcription email to %s for %s", user.email, log_id
+            )
+        except smtplib.SMTPException:
+            email_failures = True
+            logger.warning(
+                "Failed to send transcription email to %s",
+                user.email,
+                exc_info=True,
+            )
+
+    if not email_failures:
+        await checkpoint.mark("email")
+
+
+@task(**_RETRY_KWARGS)
+def process_linto_transcription(self, recording_id):
+    """Upload recording to LinTO Studio and notify user when done.
+
+    Downloads the audio file from S3 storage, uploads it to LinTO Studio
+    via the SDK, waits for transcription completion, optionally triggers
+    an LLM summary, generates a PDF via publication templates, then
+    sends an email with the PDF to room participants.
+
+    The pipeline is idempotent: every expensive/external step is checkpointed
+    in ``recording.linto_state`` and skipped on a retry if already done. Only
+    transient errors (network/timeout/HTTP 5xx) are wrapped as
+    :class:`TransientError` and retried by Celery; permanent errors propagate
+    to ``NotificationTask.on_failure`` (admin + creator email, status set to
+    NOTIFICATION_FAILED).
+    """
+    _process_linto_transcription_sync(recording_id)
+
+
+@async_to_sync
+async def _process_linto_transcription_sync(recording_id):
+    """Async implementation using LinTO SDK (idempotent / resumable)."""
+    from linto import LinTO
+
+    recording = await sync_to_async(
+        models.Recording.objects.select_related("room").get
+    )(id=recording_id)
+
+    state = ensure_state(recording)
+    state["attempts"] = int(state.get("attempts", 0)) + 1
+    await save_state(recording)
+
+    # The recording bytes (fetched from the S3 recording storage — any
+    # S3-compatible backend reached via the storage client, not just MinIO) are
+    # needed (a) to UPLOAD to LinTO Studio when no conversation is checkpointed
+    # yet, and (b) to push the original recording to Twake Drive while that step
+    # is still pending. On a resume where both are already done we skip the S3
+    # GET (and the video→audio extraction).
+    conversation_id = state.get("conversation_id")
+    twake_configured = getattr(settings, "CLOUDERY_URL", None) and getattr(
+        settings, "CLOUDERY_TOKEN", None
+    )
+    need_upload = not conversation_id
+    need_twake_bytes = bool(twake_configured) and not step_done(recording, "twake")
+
+    @sync_to_async
+    def download_from_storage():
+        s3_client = default_storage.connection.meta.client
+        s3_response = s3_client.get_object(
+            Bucket=default_storage.bucket_name,
+            Key=recording.key,
+        )
+        return s3_response["Body"].read()
+
+    file_content = None
+    audio_content = None
+    if need_upload or need_twake_bytes:
+        # 1. Download audio from S3 (transient on botocore/network errors)
+        logger.info("Downloading %s from S3 storage", recording.key)
+        with classify_external("download recording from S3"):
+            file_content = await download_from_storage()
+        logger.info(
+            "Downloaded %d bytes for recording %s",
+            len(file_content),
+            recording_id,
+        )
+
+    # 1.5 Extract audio if source is a video (LinTO only accepts audio) — only
+    # needed for the upload. Stream-copy the original AAC track into an .m4a
+    # container — no re-encoding, lossless, fast; LinTO resamples internally.
+    if need_upload:
+        if recording.extension == FileExtension.MP4.value:
+            logger.info(
+                "Demuxing audio from MP4 for LinTO for recording %s",
+                recording_id,
+            )
+            audio_content = await sync_to_async(extract_audio_from_video)(
+                file_content, output_format="copy"
+            )
+        else:
+            audio_content = file_content
+
+    # 2. Initialize SDK (auto-discovers org, auto-selects ASR service)
+    linto = LinTO(
+        auth_token=settings.LINTO_STUDIO_API_TOKEN,
+        base_url=settings.LINTO_STUDIO_BASE_URL,
+    )
+
+    language = recording.options.get("language") or "*"
+    meeting_time = recording.created_at.strftime("%d-%m-%Y_%H-%M")
+    conversation_name = f"Reunion_{meeting_time}"
+
+    # 3. Upload + start transcription — ONLY if not already uploaded. The
+    # conversation_id is checkpointed immediately, so a later crash never
+    # re-uploads (which would duplicate the Studio conversation).
+    if not conversation_id:
+        logger.info(
+            "Uploading recording %s to LinTO Studio (lang=%s)",
+            recording_id,
+            language,
+        )
+        # RuntimeError (no ASR service / no organizations) is permanent and
+        # must propagate without being wrapped → no retry, straight to
+        # on_failure. Only network/HTTP-5xx failures become TransientError.
+        with classify_external("upload to LinTO Studio"):
+            conversation_id = await linto.upload(
+                file=audio_content,
+                enable_diarization=True,
+                number_of_speaker="0",
+                language=language,
+                enablePunctuation=True,
+                name=conversation_name,
+                members_right=getattr(settings, "LINTO_STUDIO_MEMBERS_RIGHT", 0),
+            )
+        state["conversation_id"] = conversation_id
+        await save_state(recording)
+        logger.info(
+            "Uploaded recording %s, conversation_id=%s",
+            recording_id,
+            conversation_id,
+        )
+    else:
+        logger.info(
+            "Resuming recording %s with existing conversation_id=%s",
+            recording_id,
+            conversation_id,
+        )
+
+    # 4. Wait for transcription. Resume polling on the existing conversation
+    # without re-uploading. Skip entirely if already completed.
+    media = None
+    if not step_done(recording, "transcription"):
+        with classify_external("resume LinTO transcription polling"):
+            handle = await linto.poll_media(conversation_id)
+            result = await _await_media(handle, recording_id)
+
+        if not result.get("success"):
+            # Transcription engine reported an error: this is a terminal,
+            # non-retryable outcome for this conversation.
+            raise RuntimeError(
+                f"LinTO Studio transcription failed for recording {recording_id}"
+            )
+
+        media = result["media"]
+        await mark_done(recording, "transcription")
+        logger.info(
+            "Transcription done for %s: %d turns, %d chars",
+            recording_id,
+            len(media.turns),
+            len(media.full_text),
+        )
+    else:
+        # Already transcribed on a prior attempt: re-fetch the media so the
+        # downstream steps (document/twake/email) have the transcript text.
+        # One-shot fetch (no polling): raises on HTTP failure → classify_external
+        # → TransientError retry, so there is never a silent empty transcript.
+        logger.info(
+            "Transcription already done for %s, re-fetching media", recording_id
+        )
+        with classify_external("re-fetch LinTO media"):
+            # Requires the new linto SDK (get_media one-shot fetch).
+            media = await linto.get_media(conversation_id)
+
+    # 5.x Delivery — shared with process_bot_live_summary via _StepCheckpoint over
+    # recording.linto_state (identical behavior to the previous inline blocks).
+    checkpoint = _StepCheckpoint(
+        is_done=lambda name: step_done(recording, name),
+        mark=lambda name: mark_done(recording, name),
+    )
+
+    await _tag_and_move(linto, conversation_id, recording_id, checkpoint)
+    summary_result = await _summarize_conversation(
+        linto, conversation_id, recording_id, checkpoint
+    )
+    pdf_content, pub_format = await _generate_document(
+        linto, conversation_id, summary_result, recording_id, checkpoint
+    )
+
+    room_name = recording.room.name or "Meeting"
+    date_str = recording.created_at.strftime("%Y-%m-%d")
+    pub_filename, pub_mime = _publication_meta(pub_format, room_name, date_str)
+    summary_preview = _extract_summary_preview(summary_result)
+
+    # Recipient = the user who triggered the recording (RecordingAccess role=OWNER
+    # is created for the trigger user in start_room_recording — not necessarily a
+    # room admin).
+    owner_access = await sync_to_async(
+        lambda: recording.accesses.filter(role="owner").select_related("user").first()
+    )()
+    recipient_user = owner_access.user if owner_access else None
+
+    await _share_conversation(
+        linto, conversation_id, recipient_user, recording_id, checkpoint
+    )
+
+    meeting_time = recording.created_at.strftime("%d-%m-%Y_%H-%M")
+
+    async def _recording_extra_files():
+        """Original-media bytes uploaded to Twake (video + extracted audio)."""
+        files = []
+        if recording.extension == FileExtension.MP4.value:
+            files.append(
+                (f"Enregistrement_{meeting_time}.mp4", file_content, "video/mp4")
+            )
+            # OGG for drive — compressed, smaller; WAV was only for LinTO.
+            ogg_audio = await sync_to_async(extract_audio_from_video)(
+                file_content, output_format="ogg"
+            )
+            files.append(
+                (f"Enregistrement_{meeting_time}.ogg", ogg_audio, "audio/ogg")
+            )
+        else:
+            files.append(
+                (f"Enregistrement_{meeting_time}.ogg", file_content, "audio/ogg")
+            )
+        return files
+
+    transcript_text = (media.full_text or "") if media else ""
+    twake_drive_link = await _deliver_to_twake(
+        conversation_id=conversation_id,
+        recipient_user=recipient_user,
+        transcript_text=transcript_text,
+        summary_preview=summary_preview,
+        pdf_content=pdf_content,
+        pub_filename=pub_filename,
+        pub_mime=pub_mime,
+        meeting_time=meeting_time,
+        extra_files_provider=_recording_extra_files,
+        log_id=recording_id,
+        checkpoint=checkpoint,
+    )
+
+    # Recap email to the trigger user(s) (RecordingAccess role=OWNER).
+    accesses = await sync_to_async(
+        lambda: list(
+            recording.accesses.filter(role="owner")
+            .select_related("user")
+            .exclude(user__email__isnull=True)
+            .exclude(user__email="")
+        )
+    )()
+
+    await _send_recap_emails(
+        recipient_users=[access.user for access in accesses],
+        room_name=room_name,
+        meeting_dt=recording.created_at,
+        summary_preview=summary_preview,
+        twake_drive_link=twake_drive_link,
+        pdf_content=pdf_content,
+        pub_filename=pub_filename,
+        pub_mime=pub_mime,
+        log_id=recording_id,
+        checkpoint=checkpoint,
+    )
+
+
+# ── autonomous bot live-summary (no Recording) ───────────────────────────────
+# How many times to re-query Studio for the just-finalized conversation before
+# giving up THIS attempt (which raises TransientError → a later Celery retry).
+_CONV_RESOLVE_ATTEMPTS = 6
+_CONV_RESOLVE_DELAY = 2  # seconds between in-attempt re-queries
+
+
+async def _save_room_config(room):
+    """Persist only the room ``configuration`` JSON field."""
+
+    @sync_to_async
+    def _do():
+        room.save(update_fields=["configuration"])
+
+    await _do()
+
+
+async def _clear_linto_summary(room):
+    """Drop the pending ``linto_summary`` marker once delivery is complete."""
+
+    @sync_to_async
+    def _do():
+        config = room.configuration or {}
+        config.pop("linto_summary", None)
+        room.configuration = config
+        room.save(update_fields=["configuration"])
+
+    await _do()
+
+
+async def _resolve_summary_recipient(payload, room, service):
+    """Recipient of the autonomous summary: the start_bot user, else room owner."""
+    user_id = payload.get("recipient_user_id")
+    if user_id:
+        try:
+            return await sync_to_async(models.User.objects.get)(id=user_id)
+        except Exception:  # noqa: BLE001 - missing user must not crash the task
+            logger.warning(
+                "Recipient user %s not found for room %s, falling back to owner",
+                user_id,
+                room.id,
+            )
+    return await sync_to_async(service._room_owner)(room)  # noqa: SLF001
+
+
+@task(**_RETRY_KWARGS)
+def process_bot_live_summary(self, room_id):
+    """Summarize + deliver a LinTO bot's OWN live-transcription conversation.
+
+    Enqueued by ``BotTranscriptionService.stop_bot`` when the panel requested a
+    summary. It is INDEPENDENT of the recording pipeline / ``Recording`` model:
+    it resolves the Studio conversation that the quickMeeting DELETE finalized,
+    then reuses the shared summary/export/share/Twake/email delivery helpers
+    (text-only — no original audio bytes for the live path).
+
+    The conversation is resolved via
+    ``GET /api/organizations/{org}/conversations?name=<conversation_name>`` and
+    matched on ``type.from_session_id == session_id`` (the unique name passed to
+    the DELETE). Progress is checkpointed in
+    ``room.configuration["linto_summary"]["steps"]`` so a retry resumes; only
+    transient failures retry, and the task degrades gracefully when there is no
+    recipient with an email (share/Twake/email skipped, logged).
+    """
+    _process_bot_live_summary_sync(room_id)
+
+
+@async_to_sync
+async def _process_bot_live_summary_sync(room_id):
+    """Async implementation of the autonomous bot live-summary delivery."""
+    import asyncio
+
+    from linto import LinTO
+
+    from core.services.bot_transcription import BotTranscriptionService
+
+    try:
+        room = await sync_to_async(models.Room.objects.get)(id=room_id)
+    except models.Room.DoesNotExist:
+        # The room was deleted (meeting ended + cleanup) before the summary ran —
+        # nothing to summarize/deliver. No-op (do NOT retry).
+        logger.info("Room %s gone before LinTO summary ran, skipping", room_id)
+        return
+    payload = (room.configuration or {}).get("linto_summary")
+    if not payload:
+        logger.info("No pending LinTO summary for room %s, skipping", room_id)
+        return
+
+    org_id = payload.get("org_id")
+    session_id = payload.get("session_id")
+    conversation_name = payload.get("conversation_name")
+    if not (org_id and session_id and conversation_name):
+        logger.warning(
+            "Incomplete linto_summary payload for room %s: %s — aborting",
+            room_id,
+            payload,
+        )
+        await _clear_linto_summary(room)
+        return
+
+    payload["attempts"] = int(payload.get("attempts", 0)) + 1
+    await _save_room_config(room)
+
+    # Checkpoint over room.configuration["linto_summary"]["steps"].
+    def _is_done(name):
+        return bool(
+            ((room.configuration.get("linto_summary") or {}).get("steps") or {}).get(
+                name
+            )
+        )
+
+    async def _mark(name):
+        room.configuration["linto_summary"].setdefault("steps", {})[name] = True
+        await _save_room_config(room)
+
+    checkpoint = _StepCheckpoint(is_done=_is_done, mark=_mark)
+
+    service = BotTranscriptionService()
+
+    # 1. Resolve the finalized Studio conversation (retry a few seconds — the
+    # conversation exists once the DELETE returned, but allow some margin).
+    conversation_id = payload.get("conversation_id")
+    if not conversation_id:
+        for _attempt in range(_CONV_RESOLVE_ATTEMPTS):
+            with classify_external("resolve LinTO conversation id"):
+                conversation_id = await sync_to_async(service.resolve_conversation_id)(
+                    org_id, session_id, conversation_name
+                )
+            if conversation_id:
+                break
+            await asyncio.sleep(_CONV_RESOLVE_DELAY)
+        if not conversation_id:
+            # Not stored yet: retry the whole task later (transient).
+            raise TransientError(
+                f"LinTO conversation for room {room_id} not found yet "
+                f"(session {session_id}, name {conversation_name})"
+            )
+        payload["conversation_id"] = conversation_id
+        await _save_room_config(room)
+
+    # 2. Initialize the SDK and fetch the finalized media (TEXT + per-stream
+    # speaker names → "who said what" accurate). Transient on HTTP failure.
+    # Use the SAME auth as the bot (service login → fresh auth_token), NOT the
+    # static LINTO_STUDIO_API_TOKEN: that token is rotated by studio-api on
+    # restart and goes stale, whereas the email/password login always works.
+    sdk_token = await sync_to_async(service._login)()  # noqa: SLF001
+    linto = LinTO(
+        auth_token=sdk_token,
+        base_url=settings.LINTO_STUDIO_BASE_URL,
+    )
+    with classify_external("fetch LinTO media"):
+        media = await linto.get_media(conversation_id)
+
+    # 3. Resolve the recipient (graceful when none with email).
+    recipient_user = await _resolve_summary_recipient(payload, room, service)
+    if recipient_user is None or not recipient_user.email:
+        logger.warning(
+            "No recipient with email for room %s live summary — "
+            "share/Twake/email will be skipped",
+            room_id,
+        )
+
+    # 4. Tag + move + summarize + document (recipient-independent).
+    await _tag_and_move(linto, conversation_id, room_id, checkpoint)
+    summary_result = await _summarize_conversation(
+        linto, conversation_id, room_id, checkpoint
+    )
+    pdf_content, pub_format = await _generate_document(
+        linto, conversation_id, summary_result, room_id, checkpoint
+    )
+
+    room_name = room.name or "Meeting"
+    now = timezone.now()
+    date_str = now.strftime("%Y-%m-%d")
+    meeting_time = now.strftime("%d-%m-%Y_%H-%M")
+    pub_filename, pub_mime = _publication_meta(pub_format, room_name, date_str)
+    summary_preview = _extract_summary_preview(summary_result)
+
+    # 5. Share + Twake + email. Live path is TEXT-ONLY: no original audio bytes
+    # (extra_files_provider=None); the conversation already carries its text.
+    await _share_conversation(
+        linto, conversation_id, recipient_user, room_id, checkpoint
+    )
+
+    transcript_text = (media.full_text or "") if media else ""
+    twake_drive_link = await _deliver_to_twake(
+        conversation_id=conversation_id,
+        recipient_user=recipient_user,
+        transcript_text=transcript_text,
+        summary_preview=summary_preview,
+        pdf_content=pdf_content,
+        pub_filename=pub_filename,
+        pub_mime=pub_mime,
+        meeting_time=meeting_time,
+        extra_files_provider=None,
+        log_id=room_id,
+        checkpoint=checkpoint,
+    )
+
+    recipient_users = (
+        [recipient_user] if (recipient_user and recipient_user.email) else []
+    )
+    await _send_recap_emails(
+        recipient_users=recipient_users,
+        room_name=room_name,
+        meeting_dt=now,
+        summary_preview=summary_preview,
+        twake_drive_link=twake_drive_link,
+        pdf_content=pdf_content,
+        pub_filename=pub_filename,
+        pub_mime=pub_mime,
+        log_id=room_id,
+        checkpoint=checkpoint,
+    )
+
+    # Delivery complete — drop the pending marker so a later start/stop is clean.
+    await _clear_linto_summary(room)
+    logger.info(
+        "LinTO live summary completed for room %s (conversation %s)",
+        room_id,
+        conversation_id,
+    )
