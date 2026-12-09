@@ -63,6 +63,11 @@
       "subTitle": "Configureer de effecten van uw camera."
     },
     "heading": "Deelnemen aan de vergadering",
+    "participantsCount": {
+      "empty": "Er is verder niemand",
+      "present_one": "1 persoon zit in dit gesprek",
+      "present_other": "{{count}} personen zitten in dit gesprek"
+    },
     "joinLabel": "Deelnemen",
     "joinMeeting": "Deelnemen aan de vergadering",
     "toggleOff": "Klik om uit te schakelen",

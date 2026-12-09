@@ -58,6 +58,12 @@
   },
   "join": {
     "heading": "¿Unirse a la reunión?",
+    "participantsCount": {
+      "empty": "No hay nadie más aquí",
+      "present_one": "1 persona está en esta llamada",
+      "present_many": "{{count}} personas están en esta llamada",
+      "present_other": "{{count}} personas están en esta llamada"
+    },
     "effects": {
       "description": "Fondos y efectos",
       "title": "Fondos y efectos",

@@ -58,6 +58,12 @@
   },
   "join": {
     "heading": "Rejoindre la réunion ?",
+    "participantsCount": {
+      "empty": "Personne d'autre n'est ici",
+      "present_one": "1 personne est dans cet appel",
+      "present_many": "{{count}} personnes sont dans cet appel",
+      "present_other": "{{count}} personnes sont dans cet appel"
+    },
     "effects": {
       "description": "Arrière-plans et effets",
       "title": "Arrière-plans et effets",

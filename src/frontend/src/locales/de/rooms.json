@@ -63,6 +63,11 @@
       "subTitle": "Konfiguriere die Effekte deiner Kamera."
     },
     "heading": "Dem Meeting beitreten?",
+    "participantsCount": {
+      "empty": "Sonst ist niemand hier",
+      "present_one": "1 Person ist in diesem Anruf",
+      "present_other": "{{count}} Personen sind in diesem Anruf"
+    },
     "joinLabel": "Beitreten",
     "joinMeeting": "Meeting beitreten",
     "toggleOff": "Klicken, um auszuschalten",

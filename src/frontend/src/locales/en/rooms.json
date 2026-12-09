@@ -63,6 +63,11 @@
       "subTitle": "Configure your camera's effects."
     },
     "heading": "Join the meeting?",
+    "participantsCount": {
+      "empty": "No one else is here",
+      "present_one": "1 person is in this call",
+      "present_other": "{{count}} people are in this call"
+    },
     "joinLabel": "Join",
     "joinMeeting": "Join meeting",
     "toggleOff": "Click to turn off",

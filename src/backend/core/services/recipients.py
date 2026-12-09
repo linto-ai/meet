@@ -5,7 +5,11 @@ import logging
 from django.db import transaction
 
 from asgiref.sync import async_to_sync
-from livekit.api import ListParticipantsRequest  # pylint: disable=no-name-in-module
+from livekit.api import (  # pylint: disable=no-name-in-module
+    ListParticipantsRequest,
+    TwirpError,
+)
+from livekit.protocol.models import ParticipantInfo  # pylint: disable=no-name-in-module
 
 from core import models, utils
 
@@ -67,6 +71,28 @@ async def _list_participants(room_name):
         return list(response.participants)
     finally:
         await lkapi.aclose()
+
+
+_PEOPLE_KINDS = (ParticipantInfo.Kind.STANDARD, ParticipantInfo.Kind.SIP)
+
+
+def count_people(participants):
+    """How many of the participants are people (not egress, ingress or agents)."""
+    return sum(1 for p in participants if p.kind in _PEOPLE_KINDS)
+
+
+def participants_count(room_name):
+    """People in the LiveKit room: 0 if it does not exist yet, None on failure."""
+    try:
+        return count_people(_list_participants(room_name))
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        if isinstance(e, TwirpError):
+            if e.code == "not_found":
+                return 0
+        logger.warning(
+            "Could not count the participants of %s", room_name, exc_info=True
+        )
+    return None
 
 
 def present_users(room):
