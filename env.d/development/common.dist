@@ -70,6 +70,10 @@ SUMMARY_SERVICE_API_TOKEN=password
 SUMMARY_SERVICE_WEBHOOK_API_TOKEN=webhook-password
 RECORDING_DOWNLOAD_BASE_URL=http://localhost:3000/recording
 
+# Twake Chat side service: ready recordings, transcripts and summaries are
+# announced to it. Leave unset to send nothing.
+# TWAKE_CHAT_SIDE_SERVICE_URL=http://localhost:3001
+# TWAKE_CHAT_SIDE_SERVICE_SECRET=password
 
 # Recording encoding (LiveKit Egress advanced options).
 # Every video recording is encoded with parameters (height, width, fps, kbps) derived

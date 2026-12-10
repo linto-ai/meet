@@ -51,6 +51,7 @@ from core.services.recipients import (
     recording_starter,
     room_owner,
 )
+from core.services.twake_chat import announce_delivery
 from core.services.twake_drive import (
     build_linto_shortcut_filename,
     build_recording_filename,
@@ -481,6 +482,25 @@ async def _share_conversation(
             logger.exception("Share conversation error for %s, continuing", log_id)
 
 
+async def _announce_to_chat(meeting, conversation_id, summary_result, *, checkpoint):
+    """Tell the Twake Chat side service the transcript (and summary) are ready."""
+    frontend_url = getattr(settings, "LINTO_STUDIO_FRONTEND_URL", None)
+    if checkpoint.done("chat") or not (frontend_url and conversation_id):
+        return
+    url = f"{frontend_url}/interface/conversations/{conversation_id}/transcription"
+    sent = await sync_to_async(announce_delivery)(
+        meeting.room_id, "transcript", "Meeting transcript", url
+    )
+    if summary_result and _has_summary(summary_result):
+        content = summary_result.get("content")
+        preview = content[:500] if isinstance(content, str) and content else None
+        sent = sent and await sync_to_async(announce_delivery)(
+            meeting.room_id, "summary", "Meeting summary", url, preview
+        )
+    if sent:
+        await checkpoint.mark("chat")
+
+
 async def _deliver_to_twake(  # noqa: PLR0913 - delivery needs the full context
     *,
     conversation_id,
@@ -494,6 +514,7 @@ async def _deliver_to_twake(  # noqa: PLR0913 - delivery needs the full context
     extra_files_provider,
     log_id,
     checkpoint,
+    summary_result=None,
 ):
     """Upload transcript/media/shortcut/document to Twake Drive (soft-fail).
 
@@ -507,6 +528,10 @@ async def _deliver_to_twake(  # noqa: PLR0913 - delivery needs the full context
     the files), or ``None`` when Twake is not configured or the upload failed.
     A ``transcript_text`` of ``None`` leaves the transcript note out.
     """
+    await _announce_to_chat(
+        meeting, conversation_id, summary_result, checkpoint=checkpoint
+    )
+
     twake_configured = getattr(settings, "CLOUDERY_URL", None) and getattr(
         settings, "CLOUDERY_TOKEN", None
     )
@@ -1197,6 +1222,7 @@ async def _process_linto_transcription_sync(recording_id):  # noqa: PLR0915
         extra_files_provider=_recording_files(recording, file_content, owner_language),
         log_id=recording_id,
         checkpoint=checkpoint,
+        summary_result=summary_result,
     )
 
     # 6. Email the room owner, then the attendees the summary is shared with.
@@ -1529,7 +1555,7 @@ async def _process_bot_live_summary_sync(room_id):
     meeting_dt = datetime.fromisoformat(payload["stopped_at"])
     # What the Twake Drive naming needs from a "recording": the live flow has
     # none, so the meeting stands in (date/time of the stop, room).
-    meeting = SimpleNamespace(created_at=meeting_dt, room=room)
+    meeting = SimpleNamespace(created_at=meeting_dt, room=room, room_id=room.id)
     language = recipient_user.language if recipient_user else None
     pub_mime = _publication_mime(pub_format)
     pub_filename = _document_filename(meeting, pub_format, language, summary_result)
@@ -1555,6 +1581,7 @@ async def _process_bot_live_summary_sync(room_id):
         ),
         log_id=room_id,
         checkpoint=checkpoint,
+        summary_result=summary_result,
     )
 
     recipient_users = (

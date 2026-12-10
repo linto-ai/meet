@@ -1347,6 +1347,14 @@ class Base(Configuration):
     CLOUDERY_TOKEN = SecretFileValue(
         None, environ_name="CLOUDERY_TOKEN", environ_prefix=None
     )
+    # Twake Chat side service: ready recordings, transcripts and summaries are
+    # announced there. Unset (either one) = nothing is sent.
+    TWAKE_CHAT_SIDE_SERVICE_URL = values.Value(
+        None, environ_name="TWAKE_CHAT_SIDE_SERVICE_URL", environ_prefix=None
+    )
+    TWAKE_CHAT_SIDE_SERVICE_SECRET = SecretFileValue(
+        None, environ_name="TWAKE_CHAT_SIDE_SERVICE_SECRET", environ_prefix=None
+    )
     TWAKE_INSTANCE_DOMAIN = values.Value(
         "twake.linagora.com",
         environ_name="TWAKE_INSTANCE_DOMAIN",

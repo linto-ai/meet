@@ -19,6 +19,7 @@ from livekit import api as livekit_api
 from core import audit, auditing, models, utils
 from core.analytics import UserFeatureFlag, is_user_feature_flag_enabled
 from core.services.recipients import recording_recipient
+from core.services.twake_chat import announce_delivery
 from core.tasks.linto import process_linto_transcription
 from core.tasks.mail import send_email
 from core.tasks.recording import process_screen_recording_to_twake
@@ -128,6 +129,7 @@ class NotificationService:
                 email_success = self._notify_user_by_email(recording)
                 return email_success and summary_success
 
+            self._announce_recording_to_chat(recording)
             if _is_twake_configured():
                 return self._notify_screen_recording_to_twake(recording)
 
@@ -139,6 +141,16 @@ class NotificationService:
             recording.id,
         )
         return False
+
+    @staticmethod
+    def _announce_recording_to_chat(recording):
+        """Tell the Twake Chat side service the recording is ready (soft-fail)."""
+        announce_delivery(
+            recording.room_id,
+            "recording",
+            "Screen recording",
+            f"{settings.RECORDING_DOWNLOAD_BASE_URL}/{recording.id}",
+        )
 
     @staticmethod
     def _notify_screen_recording_to_twake(recording) -> bool:
