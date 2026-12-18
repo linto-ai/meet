@@ -48,6 +48,10 @@
       "subTitle": "Cấu hình hiệu ứng cho máy ảnh của bạn."
     },
     "heading": "Tham gia cuộc họp?",
+    "participantsCount": {
+      "empty": "Chưa có ai khác ở đây",
+      "present_other": "{{count}} người đang trong cuộc gọi này"
+    },
     "joinLabel": "Tham gia",
     "joinMeeting": "Tham gia cuộc họp",
     "toggleOff": "Nhấp để tắt",

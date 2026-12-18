@@ -94,7 +94,11 @@ from core.services.participants_management import (
     ParticipantsManagement,
     ParticipantsManagementException,
 )
-from core.services.recipients import present_users, recording_recipient
+from core.services.recipients import (
+    participants_count,
+    present_users,
+    recording_recipient,
+)
 from core.services.room_creation import RoomCreation
 from core.services.room_management import RoomManagement, RoomManagementException
 from core.services.room_roles import (
@@ -733,6 +737,18 @@ class RoomViewSet(  # pylint: disable=too-many-public-methods
             )
 
         return drf_response.Response(data)
+
+    @decorators.action(
+        detail=True,
+        methods=["get"],
+        url_path="participants-count",
+        permission_classes=[],
+    )
+    def participants_count(self, request, pk=None):  # pylint: disable=unused-argument
+        """How many people are in the call. The count only, never who."""
+        room, slug = self._get_object_or_unregistered_slug()
+        name = slug if room is None else str(room.id)
+        return drf_response.Response({"count": participants_count(name)})
 
     @decorators.action(
         detail=True,
