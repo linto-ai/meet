@@ -62,7 +62,8 @@
         "items": {
           "high": "Độ nét cao (tự động)",
           "medium": "Độ nét tiêu chuẩn",
-          "low": "Độ nét thấp"
+          "low": "Độ nét thấp",
+          "off": "Không có camera (tiết kiệm dữ liệu)"
         }
       }
     },
