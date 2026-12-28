@@ -10,6 +10,7 @@ and this project adheres to
 
 ### Added
 
+- ✨(frontend) meeting links open the Twake Visio mobile app when it is installed
 - 🚸(frontend) the late joiners' brief says why it failed, keeps what it has, retries
 - 🚸(backend) the late joiners' brief carries why it failed or was not updated
 - ✨(backend) a recording without speech goes to Drive, with a no-speech email

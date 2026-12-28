@@ -1,0 +1,13 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.linagora.twakevisio",
+      "sha256_cert_fingerprints": [
+        "B1:68:BB:89:1D:47:FC:24:FB:04:13:D4:AA:8D:AB:E8:E8:F9:26:E7:02:2D:9F:1B:D9:11:5B:15:9B:72:6D:31",
+        "6E:DC:C9:FA:DF:8C:F3:1A:E6:B1:36:B7:6C:AE:65:92:CC:5E:68:69:B5:0E:22:54:91:9C:8A:F6:89:8D:31:91"
+      ]
+    }
+  }
+]
