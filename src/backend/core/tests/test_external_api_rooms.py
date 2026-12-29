@@ -14,13 +14,19 @@ from django.db import DatabaseError
 import jwt
 import pytest
 import responses
+from aiohttp import ClientConnectionError
 from lasuite.oidc_resource_server.authentication import ResourceServerAuthentication
 from rest_framework.test import APIClient
 
 from core.analytics import AnalyticsEvent
 from core.audit.testing import find_events
 from core.external_api.serializers import RoomSerializer
-from core.factories import ApplicationFactory, RoomFactory, UserFactory
+from core.factories import (
+    ApplicationDomainFactory,
+    ApplicationFactory,
+    RoomFactory,
+    UserFactory,
+)
 from core.models import (
     Application,
     ApplicationScope,
@@ -29,6 +35,14 @@ from core.models import (
     Room,
     RoomAccessLevel,
     User,
+)
+from core.services.participants_management import (
+    ParticipantNotFoundException,
+    ParticipantsManagementException,
+)
+from core.services.provisional_user_service import (
+    ProvisionalUserIntegrityError,
+    ProvisionalUserService,
 )
 from core.services.room_management import (
     RoomManagement,
@@ -265,6 +279,38 @@ def test_api_rooms_list_filters_by_user():
     assert str(room1.id) in returned_ids
     assert str(room3.id) in returned_ids
     assert str(room2.id) not in returned_ids
+
+
+def test_api_rooms_list_filters_by_slug():
+    """An application that only knows a meeting link finds the room by its slug."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+    RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    token = generate_test_token(user, [ApplicationScope.ROOMS_LIST])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    response = client.get("/external-api/v1.0/rooms/", {"slug": room.slug})
+
+    assert response.status_code == 200
+    assert [r["id"] for r in response.data["results"]] == [str(room.id)]
+
+
+def test_api_rooms_list_slug_of_another_user():
+    """A slug does not reveal a room the user has no role on."""
+    user = UserFactory()
+    RoomFactory(users=[(user, RoleChoices.OWNER)])
+    room = RoomFactory(users=[(UserFactory(), RoleChoices.OWNER)])
+
+    token = generate_test_token(user, [ApplicationScope.ROOMS_LIST])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    response = client.get("/external-api/v1.0/rooms/", {"slug": room.slug})
+
+    assert response.status_code == 200
+    assert response.data["count"] == 0
 
 
 def test_api_rooms_list_access_level_in_results():
@@ -1692,6 +1738,450 @@ def test_api_rooms_delete_soft_deleted_not_owner(mock_delete_room):
     mock_delete_room.assert_not_called()
 
 
+@pytest.fixture(name="livekit")
+def fixture_livekit():
+    """LiveKit as the role service sees it, the person not being in the meeting."""
+    with mock.patch("core.services.room_roles.ParticipantsManagement") as management:
+        livekit = management.return_value
+        livekit.check_if_in_meeting.side_effect = ParticipantNotFoundException()
+        yield livekit
+
+
+def grant_access(
+    user,
+    room,
+    data,
+    scopes=(ApplicationScope.ROOMS_GRANT_ACCESS,),
+    allowed_domains=(),
+):
+    """Give a role on `room` as an application acting for `user`."""
+    token = generate_test_token(user, scopes)
+    # The most recent application, the one of the token
+    application = Application.objects.first()
+    for domain in allowed_domains:
+        ApplicationDomainFactory(application=application, domain=domain)
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    return client.post(
+        f"/external-api/v1.0/rooms/{room.pk}/grant-access/", data, format="json"
+    )
+
+
+def role_of(user, room):
+    """The role `user` holds on `room`, None without one."""
+    return (
+        ResourceAccess.objects.filter(resource=room, user=user)
+        .values_list("role", flat=True)
+        .first()
+    )
+
+
+@pytest.mark.parametrize("actor_role", [RoleChoices.OWNER, RoleChoices.ADMIN])
+def test_api_rooms_grant_access_success(livekit, caplog, actor_role):
+    """Whoever runs the room gives a role to a person known by email only,
+    administrator unless the request says otherwise."""
+    user = UserFactory()
+    delegate = UserFactory(email="delegate@example.com")
+    room = RoomFactory(users=[(user, actor_role)])
+
+    response = grant_access(user, room, {"email": "Delegate@example.com"})
+
+    assert response.status_code == 201
+    assert response.json() == {
+        "role": "administrator",
+        "created": True,
+        "provisional_user_created": False,
+    }
+    assert role_of(delegate, room) == RoleChoices.ADMIN
+    # Nobody to tell before the meeting, and nothing wrong with that
+    livekit.update.assert_not_called()
+    assert "Could not sync the role" not in caplog.text
+
+
+@pytest.mark.usefixtures("livekit")
+def test_api_rooms_grant_access_as_member():
+    """The role asked for is the one given."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": delegate.email, "role": "member"})
+
+    assert response.status_code == 201
+    assert response.json()["role"] == "member"
+    assert role_of(delegate, room) == RoleChoices.MEMBER
+
+
+def test_api_rooms_grant_access_requires_authentication():
+    """Giving a role without a token is refused."""
+    room = RoomFactory()
+
+    response = APIClient().post(
+        f"/external-api/v1.0/rooms/{room.pk}/grant-access/",
+        {"email": "delegate@example.com"},
+        format="json",
+    )
+
+    assert response.status_code == 401
+
+
+def test_api_rooms_grant_access_requires_its_own_scope():
+    """An application that may update rooms may not give roles for all that."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(
+        user, room, {"email": delegate.email}, scopes=[ApplicationScope.ROOMS_UPDATE]
+    )
+
+    assert response.status_code == 403
+    assert "Required scope: rooms:grant_access" in str(response.data)
+    assert role_of(delegate, room) is None
+
+
+def test_api_rooms_grant_access_refuses_an_addons_token():
+    """Applications only: a token signed for the addons does not reach the route."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+    token = generate_addons_test_token(user, [ApplicationScope.ROOMS_GRANT_ACCESS])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    response = client.post(
+        f"/external-api/v1.0/rooms/{room.pk}/grant-access/",
+        {"email": "delegate@example.com"},
+        format="json",
+    )
+
+    assert response.status_code == 401
+
+
+def test_api_rooms_grant_access_refuses_the_oidc_token_of_a_user():
+    """Applications only: a resource server token, which an end user holds, does
+    not reach a route that may create accounts."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION="Bearer an-oidc-access-token")
+    with mock.patch.object(
+        ResourceServerAuthentication,
+        "authenticate",
+        return_value=(user, {"scope": "rooms:grant_access"}),
+    ) as authenticate:
+        response = client.post(
+            f"/external-api/v1.0/rooms/{room.pk}/grant-access/",
+            {"email": "delegate@example.com"},
+            format="json",
+        )
+
+    assert response.status_code == 401
+    authenticate.assert_not_called()
+
+
+@pytest.mark.parametrize("actor_role", [RoleChoices.MEMBER, None])
+def test_api_rooms_grant_access_without_privileges(actor_role):
+    """The application can do no more than the user it acts for."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, actor_role)] if actor_role else [])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 403
+    assert role_of(delegate, room) is None
+
+
+def test_api_rooms_grant_access_unknown_room():
+    """A room that does not exist answers 404."""
+    response = grant_access(
+        UserFactory(), Room(pk=uuid.uuid4()), {"email": "delegate@example.com"}
+    )
+
+    assert response.status_code == 404
+
+
+def test_api_rooms_grant_access_soft_deleted():
+    """Giving a role on a deleted room answers 410."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+    room.soft_delete()
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 410
+    assert role_of(delegate, room) is None
+
+
+def test_api_rooms_grant_access_soft_deleted_after_load(livekit):
+    """A room deleted while the request is in flight gets no new role."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    def delete_the_room_meanwhile(*_args):
+        Room.objects.get(pk=room.pk).soft_delete()
+        return delegate, False
+
+    with mock.patch.object(
+        ProvisionalUserService, "get_or_create", side_effect=delete_the_room_meanwhile
+    ):
+        response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 410
+    assert role_of(delegate, room) is None
+    livekit.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "data, field",
+    [
+        ({}, "email"),
+        ({"email": "not-an-email"}, "email"),
+        ({"email": "delegate@example.com", "role": "owner"}, "role"),
+        ({"email": "delegate@example.com", "role": "king"}, "role"),
+    ],
+)
+def test_api_rooms_grant_access_rejects_invalid_requests(data, field):
+    """The email is required, and ownership cannot be given."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, data)
+
+    assert response.status_code == 400
+    assert list(response.json()) == [field]
+    assert ResourceAccess.objects.count() == 1
+    assert User.objects.count() == 1
+
+
+@pytest.mark.parametrize("role", ["administrator", "member"])
+def test_api_rooms_grant_access_is_idempotent(livekit, role):
+    """Asking again changes nothing: a calendar repeats itself at each change
+    of an event."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    first = grant_access(user, room, {"email": delegate.email, "role": role})
+    access = ResourceAccess.objects.get(resource=room, user=delegate)
+    livekit.reset_mock()
+    second = grant_access(user, room, {"email": delegate.email, "role": role})
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json() == {
+        "role": role,
+        "created": False,
+        "provisional_user_created": False,
+    }
+    unchanged = ResourceAccess.objects.get(resource=room, user=delegate)
+    assert unchanged.pk == access.pk
+    assert unchanged.updated_at == access.updated_at
+    livekit.check_if_in_meeting.assert_not_called()
+
+
+@pytest.mark.usefixtures("livekit")
+def test_api_rooms_grant_access_raises_a_member():
+    """A member becomes administrator, on the access they already have."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(
+        users=[(user, RoleChoices.OWNER), (delegate, RoleChoices.MEMBER)]
+    )
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "administrator"
+    assert response.json()["created"] is False
+    assert role_of(delegate, room) == RoleChoices.ADMIN
+
+
+@pytest.mark.parametrize(
+    "current, asked",
+    [
+        (RoleChoices.ADMIN, "member"),
+        (RoleChoices.OWNER, "member"),
+        (RoleChoices.OWNER, "administrator"),
+    ],
+)
+def test_api_rooms_grant_access_never_lowers_a_role(livekit, current, asked):
+    """A role given in Meet since outlives what the application repeats."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER), (delegate, current)])
+
+    response = grant_access(user, room, {"email": delegate.email, "role": asked})
+
+    assert response.status_code == 200
+    assert response.json()["role"] == current
+    assert role_of(delegate, room) == current
+    livekit.check_if_in_meeting.assert_not_called()
+
+
+def test_api_rooms_grant_access_to_oneself():
+    """An organizer listed among the co-hosts keeps their role."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": user.email})
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "owner"
+    assert role_of(user, room) == RoleChoices.OWNER
+
+
+def test_api_rooms_grant_access_to_oneself_after_losing_the_role():
+    """Whoever is removed from the room while asking does not come back."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.ADMIN)])
+
+    def remove_the_user_meanwhile(*_args):
+        ResourceAccess.objects.filter(resource=room, user=user).delete()
+        return user, False
+
+    with mock.patch.object(
+        ProvisionalUserService, "get_or_create", side_effect=remove_the_user_meanwhile
+    ):
+        response = grant_access(user, room, {"email": user.email})
+
+    assert response.status_code == 403
+    assert response.json() == {"error": "You cannot change your own role."}
+    assert role_of(user, room) is None
+
+
+def test_api_rooms_grant_access_unknown_email(livekit, settings):
+    """A person who never signed in gets an account to be claimed at their first
+    sign-in, and the role with it."""
+    settings.APPLICATION_ALLOW_USER_CREATION = True
+    settings.OIDC_FALLBACK_TO_EMAIL_FOR_IDENTIFICATION = True
+    settings.OIDC_USER_SUB_FIELD_IMMUTABLE = False
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": "newcomer@example.com"})
+
+    assert response.status_code == 201
+    assert response.json() == {
+        "role": "administrator",
+        "created": True,
+        "provisional_user_created": True,
+    }
+    newcomer = User.objects.get(email="newcomer@example.com")
+    assert newcomer.sub is None
+    assert role_of(newcomer, room) == RoleChoices.ADMIN
+    # Without a sub, nobody can be in the meeting under this account
+    livekit.check_if_in_meeting.assert_not_called()
+
+
+def test_api_rooms_grant_access_unknown_email_without_user_creation(settings):
+    """Where applications may not create accounts, an unknown email answers 404."""
+    settings.APPLICATION_ALLOW_USER_CREATION = False
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": "newcomer@example.com"})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "User not found."}
+    assert User.objects.count() == 1
+
+
+@mock.patch.object(
+    ProvisionalUserService, "get_or_create", side_effect=ProvisionalUserIntegrityError()
+)
+def test_api_rooms_grant_access_user_creation_conflict(_):
+    """An account that can neither be created nor found answers 409."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": "newcomer@example.com"})
+
+    assert response.status_code == 409
+    assert ResourceAccess.objects.count() == 1
+
+
+@pytest.mark.usefixtures("livekit")
+@pytest.mark.parametrize("known", [True, False])
+def test_api_rooms_grant_access_follows_the_domains_of_the_application(known, settings):
+    """An application restricted to some domains names nobody outside of them,
+    with or without an account."""
+    settings.APPLICATION_ALLOW_USER_CREATION = True
+    settings.OIDC_FALLBACK_TO_EMAIL_FOR_IDENTIFICATION = True
+    settings.OIDC_USER_SUB_FIELD_IMMUTABLE = False
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+    if known:
+        UserFactory(email="delegate@example.com")
+        UserFactory(email="delegate@example.org")
+
+    outside = grant_access(
+        user,
+        room,
+        {"email": "delegate@example.org"},
+        allowed_domains=["example.com"],
+    )
+    inside = grant_access(
+        user, room, {"email": "delegate@example.com"}, allowed_domains=["example.com"]
+    )
+
+    assert outside.status_code == 403
+    assert outside.json() == {
+        "error": "This application is not authorized for this email domain."
+    }
+    assert User.objects.filter(email="delegate@example.org").exists() is known
+    assert inside.status_code == 201
+    assert ResourceAccess.objects.count() == 2
+
+
+def test_api_rooms_grant_access_reaches_a_participant(livekit):
+    """A person already in the meeting gets their role without joining again."""
+    livekit.check_if_in_meeting.side_effect = None
+    livekit.check_if_in_meeting.return_value = True
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 201
+    livekit.check_if_in_meeting.assert_called_once_with(
+        room_name=str(room.pk), identity=delegate.sub
+    )
+    livekit.update.assert_called_once_with(
+        room_name=str(room.pk),
+        identity=delegate.sub,
+        attributes={"room_role": "administrator"},
+    )
+
+
+def test_api_rooms_grant_access_participant_disconnected(livekit):
+    """Nothing is sent to a participant LiveKit still lists but who has left."""
+    livekit.check_if_in_meeting.side_effect = None
+    livekit.check_if_in_meeting.return_value = False
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 201
+    livekit.update.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["check_if_in_meeting", "update"])
+@pytest.mark.parametrize(
+    "error", [ParticipantsManagementException(), ClientConnectionError()]
+)
+def test_api_rooms_grant_access_livekit_failure(livekit, caplog, method, error):
+    """The role is given even when LiveKit fails or cannot be reached: the
+    failure is only logged."""
+    livekit.check_if_in_meeting.side_effect = None
+    livekit.check_if_in_meeting.return_value = True
+    getattr(livekit, method).side_effect = error
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 201
+    assert role_of(delegate, room) == RoleChoices.ADMIN
+    assert "Could not sync" in caplog.text
+
+
 def test_api_rooms_response_no_url(settings):
     """Response should not include url field when APPLICATION_BASE_URL is None."""
     settings.APPLICATION_BASE_URL = None
@@ -2906,6 +3396,94 @@ def test_api_rooms_delete_crashing_is_audited(mock_delete_room, audit_events, se
     assert event["entity"]["target"]["id"] == str(room.pk)
     assert event["http"]["response"] == {"status_code": 500}
     assert event["error"] == {"message": "Could not delete the room, please try again."}
+
+
+@pytest.mark.usefixtures("livekit")
+def test_api_rooms_grant_access_is_audited(audit_events):
+    """Giving a role records who has which one on which room, and on whose behalf."""
+    user = UserFactory()
+    delegate = UserFactory(email="delegate@example.com")
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 201
+
+    [event] = find_events(audit_events, "room.access.grant")
+    access = ResourceAccess.objects.get(resource=room, user=delegate)
+
+    assert event["event"]["category"] == ["iam"]
+    assert event["event"]["type"] == ["user", "change"]
+    assert event["lasuite"]["outcome"] == "success"
+    assert event["lasuite"]["actor"]["type"] == "application"
+    assert event["user"]["id"] == str(user.pk)
+    assert event["user"]["target"]["id"] == str(delegate.pk)
+    assert event["entity"]["target"]["id"] == str(access.pk)
+    assert event["entity"]["target"]["raw"] == {
+        "resource_id": str(room.pk),
+        "user_id": str(delegate.pk),
+        "role": "administrator",
+    }
+    assert event["lasuite"]["details"] == {"user_provisioned": False}
+    assert "delegate@example.com" not in str(event)
+
+
+@pytest.mark.usefixtures("livekit")
+@pytest.mark.parametrize("previous_role", [RoleChoices.MEMBER, RoleChoices.ADMIN])
+def test_api_rooms_grant_access_audits_the_previous_role(audit_events, previous_role):
+    """The role held before tells a role that was raised from one left as it was."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER), (delegate, previous_role)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 200
+
+    [event] = find_events(audit_events, "room.access.grant")
+
+    assert event["entity"]["target"]["raw"]["role"] == "administrator"
+    assert event["lasuite"]["details"] == {
+        "previous_role": previous_role,
+        "user_provisioned": False,
+    }
+
+
+def test_api_rooms_grant_access_refused_is_audited_with_its_target(audit_events):
+    """A refusal names the room it was aimed at."""
+    user, delegate = UserFactory(), UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.MEMBER)])
+
+    response = grant_access(user, room, {"email": delegate.email})
+
+    assert response.status_code == 403
+
+    [event] = find_events(audit_events, "room.access.grant")
+
+    assert event["event"]["reason"] == "permission_denied"
+    assert event["lasuite"]["outcome"] == "denied"
+    assert event["entity"]["target"]["id"] == str(room.pk)
+
+
+def test_api_rooms_grant_access_refused_domain_is_audited(audit_events):
+    """A person refused for their domain leaves that domain, not their email."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    response = grant_access(
+        user,
+        room,
+        {"email": "delegate@example.org"},
+        allowed_domains=["example.com"],
+    )
+
+    assert response.status_code == 403
+
+    [event] = find_events(audit_events, "room.access.grant")
+
+    assert event["lasuite"]["outcome"] == "denied"
+    assert event["entity"]["target"]["id"] == str(room.pk)
+    assert event["lasuite"]["details"] == {"requested_domain": "example.org"}
+    assert "delegate@example.org" not in str(event)
 
 
 def test_api_rooms_list_is_audited(audit_events):

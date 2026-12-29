@@ -936,6 +936,7 @@ class ApplicationScope(models.TextChoices):
     ROOMS_UPDATE = "rooms:update", _("Update rooms")
     ROOMS_DELETE = "rooms:delete", _("Delete rooms")
     ROOMS_LIVEKIT_TOKEN = "rooms:livekit_token", _("Mint LiveKit tokens")
+    ROOMS_GRANT_ACCESS = "rooms:grant_access", _("Give people a role on a room")
     USERS_SESSION = "users:session", _("Create user session tokens")
 
 

@@ -8,6 +8,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 
+from django_filters import rest_framework as django_filters
 from lasuite.oidc_resource_server.authentication import ResourceServerAuthentication
 from rest_framework import decorators, mixins, viewsets
 from rest_framework import (
@@ -30,6 +31,7 @@ from core.api.feature_flag import FeatureFlag
 from core.api.locks import room_locked_for_update
 from core.services.jwt_token import JwtTokenService
 from core.services.room_management import RoomManagement, RoomManagementException
+from core.services.room_roles import RoomRoleError, RoomRoleService
 from core.services.transit_code import TransitCodeService
 
 from ..services.provisional_user_service import (
@@ -193,7 +195,8 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
     authenticated user's accessible rooms.
 
     Supported operations:
-    - list: List rooms the user has access to (requires 'rooms:list' scope)
+    - list: List rooms the user has access to, or look one up with `?slug=`
+      (requires 'rooms:list' scope)
     - retrieve: Get room details (requires 'rooms:retrieve' scope)
     - create: Create a new room owned by the user (requires 'rooms:create' scope)
     - partial_update: Update a room's access level and configuration, for
@@ -203,6 +206,9 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
     - livekit-token: Mint a LiveKit token for the user in a room (applications
       only, requires 'rooms:livekit_token' scope; no role on the room needed,
       the application vouches for the user)
+    - grant-access: Give a person, known by email, a role on a room, for
+      administrators and owners only (applications only, requires
+      'rooms:grant_access' scope)
 
     Detail operations on a soft-deleted room answer 410 Gone.
     """
@@ -230,6 +236,8 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
     ]
     queryset = models.Room.objects.all()
     serializer_class = serializers.RoomSerializer
+    filter_backends = (django_filters.DjangoFilterBackend,)
+    filterset_fields = ("slug",)
 
     def get_object(self):
         """Get the room, answer 410 if it has been deleted.
@@ -344,6 +352,70 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
         )
 
         return drf_response.Response(livekit_config)
+
+    @decorators.action(
+        detail=True,
+        methods=["post"],
+        url_path="grant-access",
+        url_name="grant-access",
+        # Applications only: the route may create accounts, so no token an end
+        # user can hold may reach it
+        authentication_classes=[authentication.ApplicationJWTAuthentication],
+        audit_action=auditing.ROOM_ACCESS_GRANT,
+    )
+    def grant_access(self, request, pk=None):  # pylint: disable=unused-argument
+        """Give a role on the room to a person known by email, on behalf of one
+        of its administrators or owners. A role is raised, never lowered: an
+        application may repeat its request."""
+        room = self.get_object()
+        serializer = serializers.GrantAccessSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+        client_id = request.auth["client_id"]
+        self.audit_details = {"requested_domain": audit.email_domain(email)}
+
+        application = models.Application.objects.get(client_id=client_id)
+        if not application.can_delegate_email(email):
+            return drf_response.Response(
+                {"error": "This application is not authorized for this email domain."},
+                status=drf_status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            user, user_created = ProvisionalUserService().get_or_create(
+                email, client_id
+            )
+            access, previous_role = RoomRoleService().grant_role(
+                room=room,
+                user=user,
+                role=serializer.validated_data["role"],
+                actor=request.user,
+            )
+        except ProvisionalUserCreationDisabledError as e:
+            raise drf_exceptions.NotFound("User not found.") from e
+        except ProvisionalUserIntegrityError:
+            return drf_response.Response(
+                {"error": "Failed to create or retrieve provisional user."},
+                status=drf_status.HTTP_409_CONFLICT,
+            )
+        except RoomRoleError as e:
+            return drf_response.Response({"error": str(e)}, status=e.status_code)
+
+        self.audit_target = access
+        self.audit_details = {
+            "previous_role": previous_role,
+            "user_provisioned": user_created,
+        }
+
+        created = previous_role is None
+        return drf_response.Response(
+            {
+                "role": access.role,
+                "created": created,
+                "provisional_user_created": user_created,
+            },
+            status=(drf_status.HTTP_201_CREATED if created else drf_status.HTTP_200_OK),
+        )
 
     def _track_room_event(self, room, event, **extra_properties):
         """Add a room operation to the audit event and forward it to analytics."""

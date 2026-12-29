@@ -32,6 +32,11 @@ ROOM_LIST = audit.Action("room.list")
 ROOM_RETRIEVE = audit.Action("room.retrieve")
 ROOM_DELETE = audit.Action("room.delete")
 ROOM_UPDATE = audit.Action("room.update")
+ROOM_ACCESS_GRANT = audit.Action(
+    "room.access.grant",
+    category=EventCategory.IAM,
+    types=(EventType.USER, EventType.CHANGE),
+)
 RECORDING_START = audit.Action("recording.start", types=(EventType.START,))
 RECORDING_STOP = audit.Action("recording.stop", types=(EventType.END,))
 RECORDING_END = audit.Action("recording.end", types=(EventType.END,))

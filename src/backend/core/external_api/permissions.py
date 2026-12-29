@@ -144,6 +144,7 @@ class HasRequiredRoomScope(BaseScopePermission):
         "partial_update": models.ApplicationScope.ROOMS_UPDATE,
         "destroy": models.ApplicationScope.ROOMS_DELETE,
         "livekit_token": models.ApplicationScope.ROOMS_LIVEKIT_TOKEN,
+        "grant_access": models.ApplicationScope.ROOMS_GRANT_ACCESS,
     }
 
 

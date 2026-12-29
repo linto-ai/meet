@@ -43,6 +43,17 @@ class LivekitTokenSerializer(BaseValidationOnlySerializer):
     sub = serializers.CharField(max_length=255, required=False, allow_blank=True)
 
 
+class GrantAccessSerializer(BaseValidationOnlySerializer):
+    """Validate a request to give a person, known by email, a role on a room."""
+
+    email = serializers.EmailField()
+    role = serializers.ChoiceField(
+        choices=[models.RoleChoices.MEMBER, models.RoleChoices.ADMIN],
+        default=models.RoleChoices.ADMIN,
+        help_text="Role to give. Ownership cannot be granted this way.",
+    )
+
+
 class RoomSerializer(serializers.ModelSerializer):
     """External API serializer for room data exposed to applications.
 
