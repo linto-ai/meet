@@ -53,6 +53,12 @@ paths:
       security:
         - BearerAuth: [rooms:list]
       parameters:
+        - name: slug
+          in: query
+          description: Only return the room with this slug, the last part of its URL
+          schema:
+            type: string
+          example: "aae-erez-aaz"
         - name: page
           in: query
           description: Page number for pagination

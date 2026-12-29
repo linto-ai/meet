@@ -8,6 +8,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 
+from django_filters import rest_framework as django_filters
 from lasuite.oidc_resource_server.authentication import ResourceServerAuthentication
 from rest_framework import decorators, mixins, viewsets
 from rest_framework import (
@@ -193,7 +194,8 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
     authenticated user's accessible rooms.
 
     Supported operations:
-    - list: List rooms the user has access to (requires 'rooms:list' scope)
+    - list: List rooms the user has access to, or look one up with `?slug=`
+      (requires 'rooms:list' scope)
     - retrieve: Get room details (requires 'rooms:retrieve' scope)
     - create: Create a new room owned by the user (requires 'rooms:create' scope)
     - partial_update: Update a room's access level and configuration, for
@@ -230,6 +232,8 @@ class RoomViewSet(  # pylint: disable=too-many-ancestors
     ]
     queryset = models.Room.objects.all()
     serializer_class = serializers.RoomSerializer
+    filter_backends = (django_filters.DjangoFilterBackend,)
+    filterset_fields = ("slug",)
 
     def get_object(self):
         """Get the room, answer 410 if it has been deleted.

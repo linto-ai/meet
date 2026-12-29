@@ -267,6 +267,38 @@ def test_api_rooms_list_filters_by_user():
     assert str(room2.id) not in returned_ids
 
 
+def test_api_rooms_list_filters_by_slug():
+    """An application that only knows a meeting link finds the room by its slug."""
+    user = UserFactory()
+    room = RoomFactory(users=[(user, RoleChoices.OWNER)])
+    RoomFactory(users=[(user, RoleChoices.OWNER)])
+
+    token = generate_test_token(user, [ApplicationScope.ROOMS_LIST])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    response = client.get("/external-api/v1.0/rooms/", {"slug": room.slug})
+
+    assert response.status_code == 200
+    assert [r["id"] for r in response.data["results"]] == [str(room.id)]
+
+
+def test_api_rooms_list_slug_of_another_user():
+    """A slug does not reveal a room the user has no role on."""
+    user = UserFactory()
+    RoomFactory(users=[(user, RoleChoices.OWNER)])
+    room = RoomFactory(users=[(UserFactory(), RoleChoices.OWNER)])
+
+    token = generate_test_token(user, [ApplicationScope.ROOMS_LIST])
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+    response = client.get("/external-api/v1.0/rooms/", {"slug": room.slug})
+
+    assert response.status_code == 200
+    assert response.data["count"] == 0
+
+
 def test_api_rooms_list_access_level_in_results():
     """Rooms should include the correct access_level for each room."""
     user = UserFactory()
