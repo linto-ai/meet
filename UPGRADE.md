@@ -16,6 +16,27 @@ the following command inside your docker container:
 
 ## [Unreleased]
 
+### LinTO fork: an application can give people a role on a room
+
+Twake Calendar can have the co-hosts of a meeting named in its invitation: they
+run the meeting even when the organizer never comes. The external API gets the
+two calls it needs, both made with the token of the organizer:
+
+- `GET /external-api/v1.0/rooms/?slug=` finds the room of a meeting link, with
+  the `rooms:list` scope.
+- `POST /external-api/v1.0/rooms/{id}/grant-access/` gives a person, known by
+  email, a role on that room, with the new `rooms:grant_access` scope.
+
+No migration grants these scopes: in the Django admin, add both by hand to the
+Twake Calendar application.
+
+An email unknown to Meet gets a provisional account when
+`APPLICATION_ALLOW_USER_CREATION` is on, as it already does when an application
+asks for a token. An application restricted to some email domains names nobody
+outside of them.
+
+Changes to make in `lasuite-meet-deploy`: none.
+
 ### LinTO fork: the summary document follows the summary's service
 
 The document attached to a summary (email, Twake Drive) is exported with the

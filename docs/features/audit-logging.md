@@ -285,6 +285,7 @@ Rooms are audited on the external API only.
 | `room.create` | A room is created through the external API, or the attempt fails | `entity.target` is the room |
 | `room.update` | A room is updated through the external API, or the attempt fails | `entity.target` is the room, refusals included. `lasuite.details.updated_fields` and `previous_access_level` |
 | `room.delete` | A room is deleted through the external API: soft deleted, its LiveKit room closed. Or the attempt fails | `entity.target` is the room, refusals included |
+| `room.access.grant` | An application gives a person a role on a room (`POST /external-api/v1.0/rooms/{id}/grant-access/`), or the attempt fails | `event.category` is `iam`. On success: `entity.target` is the access, with its `resource_id` (the room) and `role`, `user.target` the person, and `lasuite.details` holds `user_provisioned` and, when the person already had a role, `previous_role`: the same as `role` when nothing changed. Otherwise, `entity.target` is the room, and `lasuite.details.requested_domain` the email domain of the person |
 | `room.retrieve` | A room is read through the external API, or the attempt fails | `entity.target` is the room |
 | `room.list` | Rooms are listed through the external API, or the attempt fails | `lasuite.details.total` |
 

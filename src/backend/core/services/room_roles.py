@@ -2,7 +2,7 @@
 
 Single entry point for changing a user's role on a room, used by:
 - the in-meeting endpoint (promote/demote a connected participant)
-- (more to come soon)
+- the external API (an application gives a role on behalf of an organizer)
 
 `ResourceAccess` is the source of truth. The LiveKit `room_role`
 participant attribute is only a projection of it, synced best-effort.
@@ -11,7 +11,10 @@ participant attribute is only a projection of it, synced best-effort.
 from logging import getLogger
 from uuid import UUID
 
+from aiohttp import ClientError
+
 from core import models
+from core.api.locks import room_locked_for_update
 from core.services.participants_management import (
     ParticipantNotFoundException,
     ParticipantsManagement,
@@ -90,6 +93,62 @@ class RoomRoleService:
             access.save(update_fields=["role", "updated_at"])
 
         return access
+
+    def grant_role(
+        self, room: models.Room, user: models.User, role: str, actor: models.User
+    ):
+        """Give `user` at least `role` on `room`: a role is raised, never lowered.
+
+        For applications, which repeat their requests: asking again changes
+        nothing, and whoever got a higher role since keeps it. The locks keep
+        this true when another change of role crosses the request.
+
+        Returns the `ResourceAccess` and the role `user` had before, if any.
+        """
+
+        with room_locked_for_update(room) as locked_room:
+            access = (
+                models.ResourceAccess.objects.select_for_update()
+                .filter(resource=locked_room, user=user)
+                .first()
+            )
+            previous_role = access.role if access else None
+            raised = previous_role != role and previous_role in (
+                None,
+                models.RoleChoices.MEMBER,
+            )
+            if raised:
+                access = self.set_role(
+                    room=locked_room, user=user, role=role, actor=actor
+                )
+
+        # LiveKit knows a user by their `sub`, which one who never signed in lacks
+        if raised and user.sub:
+            self._sync_role_if_in_meeting(room=room, user=user, role=role)
+
+        return access, previous_role
+
+    def _sync_role_if_in_meeting(self, room: models.Room, user: models.User, role: str):
+        """Mirror the role to LiveKit if `user` is in the meeting, best-effort.
+
+        Before the meeting there is nobody to update: the token `user` joins
+        with will carry the role.
+        """
+        room_name, identity = str(room.pk), str(user.sub)
+
+        try:
+            if ParticipantsManagement().check_if_in_meeting(
+                room_name=room_name, identity=identity
+            ):
+                self._sync_livekit_role(
+                    room_name=room_name, participant_identity=identity, role=str(role)
+                )
+        except ParticipantNotFoundException:
+            pass
+        except (ParticipantsManagementException, ClientError):
+            logger.exception(
+                "Could not sync the role of user %s in room %s", user.pk, room_name
+            )
 
     def set_participant_role(
         self,
