@@ -19,6 +19,7 @@ import { joinRoom, type JoinRoomParams } from '../api/joinRoom'
 import { ApiAccessLevel, type ApiRoom } from '../api/ApiRoom'
 import { ApiLobbyStatus } from '../api/requestEntry'
 import { useLobby } from '../hooks/useLobby'
+import { ParticipantsCount } from './ParticipantsCount'
 
 const LobbyMessage = ({
   title,
@@ -153,6 +154,7 @@ export const Lobby = ({
             <H lvl={1} margin="sm" centered>
               {t('heading')}
             </H>
+            <ParticipantsCount roomId={roomId} />
             {(!isLoggedIn ||
               configData?.authenticated_users_can_edit_display_name) && (
               <Field

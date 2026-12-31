@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- ✨(frontend) the pre-join screen says how many people are already in the call
+- ✨(backend) a room tells how many people are in its call, never who
 - 🚸(frontend) the late joiners' brief says why it failed, keeps what it has, retries
 - 🚸(backend) the late joiners' brief carries why it failed or was not updated
 - ✨(backend) a recording without speech goes to Drive, with a no-speech email
