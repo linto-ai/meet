@@ -12,6 +12,7 @@ import { type ButtonRecipeProps } from '@/primitives/buttonRecipe'
 import { ToggleButtonProps } from '@/primitives/ToggleButton'
 import { TrackSource } from '@livekit/protocol'
 import { useCanPublishTrack } from '@/features/rooms/livekit/hooks/useCanPublishTrack'
+import { screenShareCaptureOptions } from '@/features/rooms/utils/screenShareCaptureOptions'
 import { screenSharePublishOptions } from '@/features/rooms/utils/screenSharePublishOptions'
 
 type Props = Omit<
@@ -31,7 +32,7 @@ export const ScreenShareToggle = ({
   const { buttonProps, enabled } = useTrackToggle({
     ...props,
     source: Track.Source.ScreenShare,
-    captureOptions: { audio: true, selfBrowserSurface: 'include' },
+    captureOptions: screenShareCaptureOptions,
     publishOptions: screenSharePublishOptions(
       room.options.publishDefaults?.videoCodec
     ),
