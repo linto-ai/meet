@@ -8,6 +8,7 @@ import { useRoomContext, useTrackToggle } from '@livekit/components-react'
 import { useRaisedHand } from '@/features/rooms/livekit/hooks/useRaisedHand'
 import { useTranslation } from 'react-i18next'
 import { Track } from 'livekit-client'
+import { screenShareCaptureOptions } from '@/features/rooms/utils/screenShareCaptureOptions'
 import { screenSharePublishOptions } from '@/features/rooms/utils/screenSharePublishOptions'
 
 type PipOverflowItemsProps = {
@@ -25,7 +26,7 @@ export const PipOptionsMenuItems = ({
   const { buttonProps: screenShareProps, enabled: isScreenSharing } =
     useTrackToggle({
       source: Track.Source.ScreenShare,
-      captureOptions: { audio: true, selfBrowserSurface: 'include' },
+      captureOptions: screenShareCaptureOptions,
       publishOptions: screenSharePublishOptions(
         room.options.publishDefaults?.videoCodec
       ),
